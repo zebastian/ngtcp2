@@ -122,6 +122,7 @@ static const MunitTest tests[] = {
   munit_void_test(test_ngtcp2_conn_amplification),
   munit_void_test(test_ngtcp2_conn_encode_0rtt_transport_params),
   munit_void_test(test_ngtcp2_conn_create_ack_frame),
+  munit_void_test(test_ngtcp2_conn_ack_delay_setting),
   munit_void_test(test_ngtcp2_conn_grease_quic_bit),
   munit_void_test(test_ngtcp2_conn_send_stream_data_blocked),
   munit_void_test(test_ngtcp2_conn_send_data_blocked),
@@ -24631,4 +24632,53 @@ void test_ngtcp2_ccerr_set_liberr(void) {
   ngtcp2_ccerr_set_liberr(&ccerr, NGTCP2_ERR_RETRY, NULL, 0);
 
   assert_enum(ngtcp2_ccerr_type, NGTCP2_CCERR_TYPE_RETRY, ==, ccerr.type);
+}
+
+void test_ngtcp2_conn_ack_delay_setting(void) {
+  ngtcp2_conn *conn;
+  ngtcp2_settings settings;
+  conn_options opts;
+  ngtcp2_tpe tpe;
+  ngtcp2_frame fr;
+  uint8_t buf[1200];
+  size_t pktlen;
+  int rv;
+  size_t i;
+  const struct {
+    ngtcp2_duration ack_delay;
+    ngtcp2_duration smoothed_rtt;
+    ngtcp2_duration expiry;
+  } cases[] = {
+    /* By default, an eighth of the RTT, at most max_ack_delay. */
+    {0, 10 * NGTCP2_MILLISECONDS, 1250 * NGTCP2_MICROSECONDS},
+    {0, 400 * NGTCP2_MILLISECONDS, 25 * NGTCP2_MILLISECONDS},
+    /* Set, it is what is set, whatever the RTT ... */
+    {20 * NGTCP2_MILLISECONDS, 10 * NGTCP2_MILLISECONDS,
+     20 * NGTCP2_MILLISECONDS},
+    /* ... and at most max_ack_delay. */
+    {100 * NGTCP2_MILLISECONDS, 10 * NGTCP2_MILLISECONDS,
+     25 * NGTCP2_MILLISECONDS},
+  };
+
+  for (i = 0; i < ngtcp2_arraylen(cases); ++i) {
+    server_default_settings(&settings);
+    settings.ack_delay = cases[i].ack_delay;
+
+    opts = (conn_options){
+      .settings = &settings,
+    };
+
+    setup_default_server_with_options(&conn, opts);
+    ngtcp2_tpe_init_conn(&tpe, conn);
+    conn->cstat.smoothed_rtt = cases[i].smoothed_rtt;
+
+    fr.ping.type = NGTCP2_FRAME_PING;
+    pktlen = ngtcp2_tpe_write_1rtt(&tpe, buf, sizeof(buf), &fr, 1);
+    rv = ngtcp2_conn_read_pkt(conn, &null_path.path, NULL, buf, pktlen, 0);
+
+    assert_int(0, ==, rv);
+    assert_uint64(cases[i].expiry, ==, ngtcp2_conn_ack_delay_expiry(conn));
+
+    ngtcp2_conn_del(conn);
+  }
 }

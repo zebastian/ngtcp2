@@ -1915,6 +1915,11 @@ void ngtcp2_conn_del(ngtcp2_conn *conn) {
  * ACK.
  */
 static ngtcp2_duration conn_compute_ack_delay(const ngtcp2_conn *conn) {
+  if (conn->local.settings.ack_delay) {
+    return ngtcp2_min(conn->local.transport_params.max_ack_delay,
+                      conn->local.settings.ack_delay);
+  }
+
   return ngtcp2_min(
     conn->local.transport_params.max_ack_delay,
     ngtcp2_max(conn->cstat.smoothed_rtt / 8, NGTCP2_NANOSECONDS));

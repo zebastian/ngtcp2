@@ -1871,7 +1871,8 @@ typedef enum ngtcp2_token_type {
 #define NGTCP2_SETTINGS_V3 3
 #define NGTCP2_SETTINGS_V4 4
 #define NGTCP2_SETTINGS_V5 5
-#define NGTCP2_SETTINGS_VERSION NGTCP2_SETTINGS_V5
+#define NGTCP2_SETTINGS_V6 6
+#define NGTCP2_SETTINGS_VERSION NGTCP2_SETTINGS_V6
 
 /**
  * @struct
@@ -2150,6 +2151,17 @@ typedef struct ngtcp2_settings {
    * .. version-added:: 1.26.0
    */
   size_t write_stream_data_thresh;
+  /* The following fields have been added since NGTCP2_SETTINGS_V6. */
+  /**
+   * :member:`ack_delay` is how long the local endpoint waits before it
+   * acknowledges fewer than :member:`ack_thresh` ACK eliciting
+   * packets.  It is capped at the max_ack_delay transport parameter
+   * the local endpoint sends.  0, the default, means
+   * min(max_ack_delay, smoothed RTT / 8): on a short path the
+   * endpoint then acknowledges a paced peer's packets nearly one by
+   * one, which can fill a narrow return path.
+   */
+  ngtcp2_duration ack_delay;
 } ngtcp2_settings;
 
 /**
