@@ -26,12 +26,16 @@
 
 #include <stdio.h>
 #include <assert.h>
+#include <string.h>
 
 #include "ngtcp2_cc.h"
+#include "ngtcp2_rst.h"
+#include "ngtcp2_cruise.h"
 #include "ngtcp2_test_helper.h"
 
 static const MunitTest tests[] = {
   munit_void_test(test_ngtcp2_cbrt),
+  munit_void_test(test_ngtcp2_cc_cruise),
   munit_test_end(),
 };
 
@@ -53,4 +57,248 @@ void test_ngtcp2_cbrt(void) {
 
   assert_uint64(2642245, ==, ngtcp2_cbrt(UINT64_MAX));
   assert_uint64(0, ==, ngtcp2_cbrt(0));
+}
+
+static void cruise_setup(ngtcp2_log *log, ngtcp2_conn_stat *cstat,
+                         ngtcp2_rst *rst) {
+  memset(cstat, 0, sizeof(*cstat));
+  cstat->max_tx_udp_payload_size = 1200;
+  cstat->cwnd = ngtcp2_cc_compute_initcwnd(1200);
+  cstat->ssthresh = UINT64_MAX;
+  cstat->congestion_recovery_start_ts = UINT64_MAX;
+  cstat->first_rtt_sample_ts = UINT64_MAX;
+  cstat->initial_rtt = NGTCP2_DEFAULT_INITIAL_RTT;
+  cstat->min_rtt = UINT64_MAX;
+
+  ngtcp2_rst_init(rst);
+  ngtcp2_log_init(log, NULL, NULL, NULL, NULL, 0, NULL);
+}
+
+#define CRUISE_RING 8192
+
+/* cruise_link is a bottleneck of rate bytes per second, delay
+   each way, that loses what leaves it in [fade_from, fade_to), and a
+   receiver that acknowledges every ack_every-th packet, or 25 ms
+   after one. */
+typedef struct cruise_link {
+  ngtcp2_cc_cruise cruise;
+  ngtcp2_conn_stat cstat;
+  ngtcp2_rst rst;
+  ngtcp2_log log;
+  uint64_t rate;
+  ngtcp2_duration delay;
+  int64_t ack_every;
+  ngtcp2_tstamp fade_from, fade_to;
+  ngtcp2_tstamp t, next_send, free_ts;
+  int64_t sent, arrived, acked, last_received;
+  ngtcp2_tstamp ack_due;
+  size_t ack_head, ack_tail;
+  uint64_t received, max_queue;
+  struct {
+    ngtcp2_tstamp sent_ts, arrive_ts;
+    uint64_t delivered;
+    int lost;
+  } pkts[CRUISE_RING];
+  struct {
+    ngtcp2_tstamp ts;
+    int64_t largest;
+  } acks[CRUISE_RING];
+} cruise_link;
+
+static void cruise_link_init(cruise_link *l, uint64_t rate,
+                             ngtcp2_duration delay) {
+  memset(l, 0, sizeof(*l));
+  cruise_setup(&l->log, &l->cstat, &l->rst);
+  ngtcp2_cc_cruise_init(&l->cruise, &l->log, &l->cstat, &l->rst);
+  l->rate = rate;
+  l->delay = delay;
+  l->ack_every = 2;
+  l->ack_due = UINT64_MAX;
+  l->fade_from = l->fade_to = UINT64_MAX;
+  l->t = l->next_send = NGTCP2_SECONDS;
+  l->cstat.first_rtt_sample_ts = 0;
+  l->cstat.min_rtt = l->cstat.smoothed_rtt = l->cstat.latest_rtt = 2 * delay;
+}
+
+static void cruise_link_send(cruise_link *l) {
+  size_t i = (size_t)(l->sent % CRUISE_RING);
+  ngtcp2_tstamp start = ngtcp2_max(l->t, l->free_ts);
+  ngtcp2_cc_pkt pkt;
+
+  l->max_queue =
+    ngtcp2_max(l->max_queue, (start - l->t) * l->rate / NGTCP2_SECONDS);
+  l->free_ts = start + 1200 * NGTCP2_SECONDS / l->rate;
+  l->pkts[i].sent_ts = l->t;
+  l->pkts[i].arrive_ts = l->free_ts + l->delay;
+  l->pkts[i].delivered = l->rst.delivered;
+  l->pkts[i].lost = l->free_ts >= l->fade_from && l->free_ts < l->fade_to;
+
+  ngtcp2_cc_pkt_init(&pkt, l->sent, 1200, NGTCP2_PKTNS_ID_APPLICATION, l->t, 0,
+                     0, 0);
+  ++l->sent;
+  l->cstat.bytes_in_flight += 1200;
+  l->cruise.cc.on_pkt_sent(&l->cruise.cc, &l->cstat, &pkt);
+
+  l->next_send = ngtcp2_max(l->next_send, l->t) +
+                 ((1200 * l->cstat.pacing_interval_m) >> 10);
+}
+
+static void cruise_link_ack(cruise_link *l, int64_t largest) {
+  size_t li = (size_t)(largest % CRUISE_RING), i;
+  ngtcp2_cc_ack ack = {0};
+  ngtcp2_cc_pkt pkt;
+
+  for (; l->acked <= largest; ++l->acked) {
+    i = (size_t)(l->acked % CRUISE_RING);
+    ngtcp2_cc_pkt_init(&pkt, l->acked, 1200, NGTCP2_PKTNS_ID_APPLICATION,
+                       l->pkts[i].sent_ts, 0, 0, 0);
+    l->cstat.bytes_in_flight -= 1200;
+    if (l->pkts[i].lost) {
+      ack.bytes_lost += 1200;
+      l->rst.lost += 1200;
+      l->cruise.cc.on_pkt_lost(&l->cruise.cc, &l->cstat, &pkt, l->t);
+    } else {
+      ack.bytes_delivered += 1200;
+      l->rst.delivered += 1200;
+      l->cruise.cc.on_pkt_acked(&l->cruise.cc, &l->cstat, &pkt, l->t);
+    }
+  }
+
+  ack.largest_pkt_sent_ts = ack.latest_acked_pkt_sent_ts = l->pkts[li].sent_ts;
+  ack.pkt_delivered = l->pkts[li].delivered;
+  ack.rtt = ack.latest_rtt = l->t - l->pkts[li].sent_ts;
+  l->cstat.latest_rtt = ack.rtt;
+  l->cstat.smoothed_rtt = (7 * l->cstat.smoothed_rtt + ack.rtt) / 8;
+  l->cruise.cc.on_ack_recv(&l->cruise.cc, &l->cstat, &ack, l->t);
+}
+
+/* cruise_link_run sends as fast as cruise lets it until end. */
+static void cruise_link_run(cruise_link *l, ngtcp2_tstamp end) {
+  ngtcp2_tstamp tn;
+  size_t i;
+
+  for (;;) {
+    tn = UINT64_MAX;
+    if (l->cstat.bytes_in_flight + 1200 <= l->cstat.cwnd) {
+      tn = ngtcp2_max(l->next_send, l->t);
+    }
+    if (l->arrived < l->sent) {
+      tn = ngtcp2_min(tn, l->pkts[l->arrived % CRUISE_RING].arrive_ts);
+    }
+    if (l->ack_head < l->ack_tail) {
+      tn = ngtcp2_min(tn, l->acks[l->ack_head % CRUISE_RING].ts);
+    }
+    tn = ngtcp2_min(tn, l->ack_due);
+    if (tn > end) {
+      l->t = end;
+      return;
+    }
+
+    l->t = tn;
+
+    for (; l->arrived < l->sent; ++l->arrived) {
+      i = (size_t)(l->arrived % CRUISE_RING);
+      if (l->pkts[i].arrive_ts > l->t) {
+        break;
+      }
+      if (l->pkts[i].lost) {
+        continue;
+      }
+      l->last_received = l->arrived;
+      if (++l->received % l->ack_every) {
+        l->ack_due = ngtcp2_min(l->ack_due, l->t + 25 * NGTCP2_MILLISECONDS);
+        continue;
+      }
+      l->ack_due = l->t;
+    }
+
+    if (l->t >= l->ack_due) {
+      l->acks[l->ack_tail % CRUISE_RING].ts = l->t + l->delay;
+      l->acks[l->ack_tail % CRUISE_RING].largest = l->last_received;
+      ++l->ack_tail;
+      l->received = 0;
+      l->ack_due = UINT64_MAX;
+    }
+
+    for (; l->ack_head < l->ack_tail &&
+           l->acks[l->ack_head % CRUISE_RING].ts <= l->t;
+         ++l->ack_head) {
+      cruise_link_ack(l, l->acks[l->ack_head % CRUISE_RING].largest);
+    }
+
+    while (l->t >= l->next_send &&
+           l->cstat.bytes_in_flight + 1200 <= l->cstat.cwnd) {
+      cruise_link_send(l);
+    }
+  }
+}
+
+void test_ngtcp2_cc_cruise(void) {
+  static cruise_link l;
+  uint64_t delivered;
+
+  /* Loss is no congestion signal. */
+  cruise_link_init(&l, 1000000, 250 * NGTCP2_MILLISECONDS);
+
+  assert_int(NGTCP2_CRUISE_PHASE_SEEK, ==, l.cruise.phase);
+  assert_null(l.cruise.cc.congestion_event);
+  assert_null(l.cruise.cc.on_persistent_congestion);
+
+  /* A 500 ms path starts with a train, whose dispersion gives the
+     rate at once, with no more queue than the train. */
+  cruise_link_run(&l, 3 * NGTCP2_SECONDS);
+
+  assert_int(NGTCP2_CRUISE_PHASE_SEEK, !=, l.cruise.phase);
+  assert_uint64(950000, <=, l.cruise.cap);
+  assert_uint64(1050000, >=, l.cruise.cap);
+  assert_uint64(160 * 1200, >=, l.max_queue);
+
+  /* It keeps the link busy, and the queue short. */
+  delivered = l.rst.delivered;
+  l.max_queue = 0;
+  cruise_link_run(&l, 13 * NGTCP2_SECONDS);
+
+  assert_uint64(9500000, <=, l.rst.delivered - delivered);
+  assert_uint64(60000, >=, l.max_queue);
+
+  /* A fade loses everything for 500 ms; the rate holds. */
+  l.fade_from = l.t + NGTCP2_SECONDS;
+  l.fade_to = l.fade_from + 500 * NGTCP2_MILLISECONDS;
+  cruise_link_run(&l, l.fade_to + 5 * NGTCP2_SECONDS);
+
+  assert_uint64(950000, <=, l.cruise.cap);
+  assert_uint64(1050000, >=, l.cruise.cap);
+  assert_uint64(0, ==, l.cruise.recall);
+
+  /* The link steps down to a quarter: the rate follows, and the old
+     one is remembered ... */
+  l.rate = 250000;
+  cruise_link_run(&l, l.t + 3 * NGTCP2_SECONDS);
+
+  assert_uint64(300000, >=, l.cruise.cap);
+  assert_uint64(950000, <=, l.cruise.recall);
+
+  /* ... and tried again, once the link steps back up. */
+  l.rate = 1000000;
+  cruise_link_run(&l, l.t + 2500 * NGTCP2_MILLISECONDS);
+
+  assert_uint64(900000, <=, l.cruise.cap);
+  assert_uint64(0, ==, l.cruise.recall);
+
+  /* A short path seeks; it finds the rate within 5%. */
+  cruise_link_init(&l, 1000000, 10 * NGTCP2_MILLISECONDS);
+  cruise_link_run(&l, 3 * NGTCP2_SECONDS);
+
+  assert_int(NGTCP2_CRUISE_PHASE_SEEK, !=, l.cruise.phase);
+  assert_uint64(950000, <=, l.cruise.cap);
+  assert_uint64(1050000, >=, l.cruise.cap);
+
+  /* An acknowledgement every 8 packets does not slow seek: it doubles
+     every round trip. */
+  cruise_link_init(&l, 12500000, 15 * NGTCP2_MILLISECONDS);
+  l.ack_every = 8;
+  cruise_link_run(&l, l.t + 300 * NGTCP2_MILLISECONDS);
+
+  assert_int(NGTCP2_CRUISE_PHASE_SEEK, !=, l.cruise.phase);
+  assert_uint64(11250000, <=, l.cruise.cap);
 }

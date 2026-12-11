@@ -1763,8 +1763,21 @@ typedef enum ngtcp2_cc_algo {
   /**
    * :enum:`NGTCP2_CC_ALGO_BBR` represents BBR v2.
    */
-  NGTCP2_CC_ALGO_BBR = 0x02
+  NGTCP2_CC_ALGO_BBR = 0x02,
+  /**
+   * :enum:`NGTCP2_CC_ALGO_CRUISE` represents Cruise, which
+   * paces at the highest rate the path delivered lately, holds it
+   * through fades, and keeps a queue of a few milliseconds.  It
+   * follows a link that steps down to a lower rate, and tries the
+   * old one again later.  It is meant for long, dedicated links whose
+   * losses are noise and outages rather than congestion, and ignores
+   * loss.
+   */
+  NGTCP2_CC_ALGO_CRUISE = 0x03
 } ngtcp2_cc_algo;
+
+/* Let an application test for this with #ifdef. */
+#define NGTCP2_CC_ALGO_CRUISE NGTCP2_CC_ALGO_CRUISE
 
 /**
  * @functypedef

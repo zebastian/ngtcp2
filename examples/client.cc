@@ -2104,7 +2104,7 @@ Options:
               specified.
   --disable-early-data
               Disable early data.
-  --cc=(cubic|reno|bbr)
+  --cc=(cubic|reno|bbr|cruise)
               The name of congestion controller algorithm.
               Default: )"
             << util::strccalgo(config.cc_algo) << R"(
@@ -2515,7 +2515,11 @@ int main(int argc, char **argv) {
           config.cc_algo = NGTCP2_CC_ALGO_BBR;
           break;
         }
-        std::println(stderr, "cc: specify cubic, reno, or bbr");
+        if (cc == "cruise"sv) {
+          config.cc_algo = NGTCP2_CC_ALGO_CRUISE;
+          break;
+        }
+        std::println(stderr, "cc: specify cubic, reno, bbr, or cruise");
         exit(EXIT_FAILURE);
       }
       case 28:

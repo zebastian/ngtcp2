@@ -724,7 +724,8 @@ ngtcp2_conn *setup_conn(FuzzedDataProvider &fuzzed_data_provider,
   settings.log_write = log_write;
   settings.qlog_write = qlog_write;
   settings.cc_algo = fuzzed_data_provider.PickValueInArray(
-    {NGTCP2_CC_ALGO_RENO, NGTCP2_CC_ALGO_CUBIC, NGTCP2_CC_ALGO_BBR});
+    {NGTCP2_CC_ALGO_RENO, NGTCP2_CC_ALGO_CUBIC, NGTCP2_CC_ALGO_BBR,
+     NGTCP2_CC_ALGO_CRUISE});
 
   ngtcp2_transport_params params;
 

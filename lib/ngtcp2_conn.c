@@ -1515,6 +1515,11 @@ static int conn_new(ngtcp2_conn **pconn, const ngtcp2_cid *dcid,
                        &(*pconn)->rst, settings->initial_ts, &(*pconn)->pcg);
 
     break;
+  case NGTCP2_CC_ALGO_CRUISE:
+    ngtcp2_cc_cruise_init(&(*pconn)->cruise, &(*pconn)->log, &(*pconn)->cstat,
+                          &(*pconn)->rst);
+
+    break;
   default:
     ngtcp2_unreachable();
   }
