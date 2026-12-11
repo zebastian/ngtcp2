@@ -333,6 +333,43 @@ void ngtcp2_cc_reno_cc_on_persistent_congestion(ngtcp2_cc *cc,
 void ngtcp2_cc_reno_cc_reset(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat,
                              ngtcp2_tstamp ts);
 
+/* NGTCP2_HYBLA_RTT0 is Hybla's reference RTT. */
+#define NGTCP2_HYBLA_RTT0 (25 * NGTCP2_MILLISECONDS)
+
+/* ngtcp2_cc_hybla is the Hybla congestion controller (C. Caini and
+   R. Firrincieli, "TCP Hybla: a TCP enhancement for heterogeneous
+   networks", 2004): Reno, with the window growing per RTT as Reno's
+   would at an RTT of NGTCP2_HYBLA_RTT0.  It follows Linux's
+   tcp_hybla.c, but grows per acknowledged byte, as ngtcp2's Reno
+   does, rather than per ACK, and takes rho from the smallest RTT
+   sample rather than the smallest smoothed RTT: QUIC's first sample
+   is the handshake's, which a narrow return link stretches, and the
+   smoothed RTT would keep it long after. */
+typedef struct ngtcp2_cc_hybla {
+  ngtcp2_cc cc;
+  uint64_t pending_add;
+  /* min_rtt is the smallest RTT sample seen. */
+  ngtcp2_duration min_rtt;
+  /* rho_3ls is rho = max(min_rtt / NGTCP2_HYBLA_RTT0, 1), with 3
+     bits extra precision. */
+  uint64_t rho_3ls;
+} ngtcp2_cc_hybla;
+
+void ngtcp2_cc_hybla_init(ngtcp2_cc_hybla *hybla, ngtcp2_log *log,
+                          ngtcp2_conn_stat *cstat);
+
+void ngtcp2_cc_hybla_cc_on_pkt_acked(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat,
+                                     const ngtcp2_cc_pkt *pkt,
+                                     ngtcp2_tstamp ts);
+
+void ngtcp2_cc_hybla_cc_congestion_event(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat,
+                                         ngtcp2_tstamp sent_ts,
+                                         const ngtcp2_cc_ack *ack,
+                                         ngtcp2_tstamp ts);
+
+void ngtcp2_cc_hybla_cc_reset(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat,
+                              ngtcp2_tstamp ts);
+
 typedef struct ngtcp2_cubic_vars {
   uint64_t cwnd_prior;
   uint64_t w_max;

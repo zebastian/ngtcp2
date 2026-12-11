@@ -203,6 +203,146 @@ void ngtcp2_cc_reno_cc_reset(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat,
   reno_cc_reset(reno, cstat);
 }
 
+/* NGTCP2_HYBLA_MAX_RHO_3LS caps rho at 1024, an RTT of 25.6s, which
+   keeps the window arithmetic in 64 bits. */
+#define NGTCP2_HYBLA_MAX_RHO_3LS (1024 << 3)
+/* NGTCP2_HYBLA_MAX_CWND_PKTS caps the window in packets, as Linux's
+   tcp_hybla.c does. */
+#define NGTCP2_HYBLA_MAX_CWND_PKTS 65535
+
+/* hybla_fraction returns 2^(n/8), 0 <= n < 8, with 7 bits extra
+   precision. */
+static uint64_t hybla_fraction(uint64_t n) {
+  static const uint64_t fractions[] = {
+    128, 139, 152, 165, 181, 197, 215, 234,
+  };
+
+  assert(n < ngtcp2_arraylen(fractions));
+
+  return fractions[n];
+}
+
+static void hybla_cc_reset(ngtcp2_cc_hybla *hybla, ngtcp2_conn_stat *cstat) {
+  hybla->pending_add = 0;
+  hybla->min_rtt = UINT64_MAX;
+  hybla->rho_3ls = 1 << 3;
+
+  init_pacing_rate(cstat);
+}
+
+void ngtcp2_cc_hybla_init(ngtcp2_cc_hybla *hybla, ngtcp2_log *log,
+                          ngtcp2_conn_stat *cstat) {
+  *hybla = (ngtcp2_cc_hybla){
+    .cc =
+      {
+        .log = log,
+        .on_pkt_acked = ngtcp2_cc_hybla_cc_on_pkt_acked,
+        .congestion_event = ngtcp2_cc_hybla_cc_congestion_event,
+        .on_persistent_congestion = ngtcp2_cc_reno_cc_on_persistent_congestion,
+        .reset = ngtcp2_cc_hybla_cc_reset,
+      },
+  };
+
+  hybla_cc_reset(hybla, cstat);
+}
+
+/* hybla_update_rho recomputes rho when the smallest RTT sample
+   falls. */
+static void hybla_update_rho(ngtcp2_cc_hybla *hybla,
+                             const ngtcp2_conn_stat *cstat) {
+  uint64_t rho_3ls;
+
+  if (cstat->first_rtt_sample_ts == UINT64_MAX ||
+      cstat->min_rtt >= hybla->min_rtt) {
+    return;
+  }
+
+  hybla->min_rtt = cstat->min_rtt;
+
+  rho_3ls = (hybla->min_rtt << 3) / NGTCP2_HYBLA_RTT0;
+  rho_3ls = ngtcp2_max(rho_3ls, 1 << 3);
+  hybla->rho_3ls = ngtcp2_min(rho_3ls, NGTCP2_HYBLA_MAX_RHO_3LS);
+}
+
+void ngtcp2_cc_hybla_cc_on_pkt_acked(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat,
+                                     const ngtcp2_cc_pkt *pkt,
+                                     ngtcp2_tstamp ts) {
+  ngtcp2_cc_hybla *hybla = ngtcp2_struct_of(cc, ngtcp2_cc_hybla, cc);
+  uint64_t inc_7ls, rho2_7ls, m, d;
+  (void)ts;
+
+  hybla_update_rho(hybla, cstat);
+
+  if (in_congestion_recovery(cstat, pkt->sent_ts) || pkt->is_app_limited) {
+    return;
+  }
+
+  if (cstat->cwnd < cstat->ssthresh) {
+    /* 2^rho - 1 per byte acknowledged, 2^rho computed as 2 to the
+       integral part of rho times 2 to its fraction. */
+    inc_7ls = (1ULL << ngtcp2_min(hybla->rho_3ls >> 3, 16)) *
+                hybla_fraction(hybla->rho_3ls & 7) -
+              128;
+    cstat->cwnd += (pkt->pktlen * inc_7ls) >> 7;
+    cstat->cwnd = ngtcp2_min(cstat->cwnd, cstat->ssthresh);
+    cstat->cwnd = ngtcp2_min(cstat->cwnd, NGTCP2_HYBLA_MAX_CWND_PKTS *
+                                            cstat->max_tx_udp_payload_size);
+
+    set_pacing_rate(cstat);
+
+    ngtcp2_log_infof(hybla->cc.log, NGTCP2_LOG_EVENT_CCA, "pkn=", pkt->pkt_num,
+                     " acked, slow start rho_3ls=", hybla->rho_3ls,
+                     " cwnd=", cstat->cwnd);
+    return;
+  }
+
+  /* rho^2 packets per window acknowledged. */
+  rho2_7ls = (hybla->rho_3ls * hybla->rho_3ls) << 1;
+  m = rho2_7ls * cstat->max_tx_udp_payload_size * pkt->pktlen +
+      hybla->pending_add;
+  d = cstat->cwnd << 7;
+  hybla->pending_add = m % d;
+  cstat->cwnd += m / d;
+  cstat->cwnd = ngtcp2_min(cstat->cwnd, NGTCP2_HYBLA_MAX_CWND_PKTS *
+                                          cstat->max_tx_udp_payload_size);
+
+  set_pacing_rate(cstat);
+}
+
+void ngtcp2_cc_hybla_cc_congestion_event(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat,
+                                         ngtcp2_tstamp sent_ts,
+                                         const ngtcp2_cc_ack *ack,
+                                         ngtcp2_tstamp ts) {
+  ngtcp2_cc_hybla *hybla = ngtcp2_struct_of(cc, ngtcp2_cc_hybla, cc);
+  uint64_t min_cwnd;
+  (void)ack;
+
+  if (in_congestion_recovery(cstat, sent_ts)) {
+    return;
+  }
+
+  cstat->congestion_recovery_start_ts = ts;
+  cstat->cwnd >>= NGTCP2_LOSS_REDUCTION_FACTOR_BITS;
+  min_cwnd = 2 * cstat->max_tx_udp_payload_size;
+  cstat->cwnd = ngtcp2_max(cstat->cwnd, min_cwnd);
+  cstat->ssthresh = cstat->cwnd;
+
+  hybla->pending_add = 0;
+
+  set_pacing_rate(cstat);
+
+  ngtcp2_log_infof(hybla->cc.log, NGTCP2_LOG_EVENT_CCA,
+                   "reduce cwnd because of packet loss cwnd=", cstat->cwnd);
+}
+
+void ngtcp2_cc_hybla_cc_reset(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat,
+                              ngtcp2_tstamp ts) {
+  ngtcp2_cc_hybla *hybla = ngtcp2_struct_of(cc, ngtcp2_cc_hybla, cc);
+  (void)ts;
+
+  hybla_cc_reset(hybla, cstat);
+}
+
 static void cubic_vars_reset(ngtcp2_cubic_vars *v) {
   v->cwnd_prior = 0;
   v->w_max = 0;

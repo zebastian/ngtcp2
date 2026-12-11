@@ -380,6 +380,8 @@ std::string_view strccalgo(ngtcp2_cc_algo cc_algo) {
     return "bbr"sv;
   case NGTCP2_CC_ALGO_CRUISE:
     return "cruise"sv;
+  case NGTCP2_CC_ALGO_HYBLA:
+    return "hybla"sv;
   default:
     assert(0);
     abort();

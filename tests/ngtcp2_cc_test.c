@@ -36,6 +36,7 @@
 static const MunitTest tests[] = {
   munit_void_test(test_ngtcp2_cbrt),
   munit_void_test(test_ngtcp2_cc_cruise),
+  munit_void_test(test_ngtcp2_cc_hybla),
   munit_test_end(),
 };
 
@@ -301,4 +302,119 @@ void test_ngtcp2_cc_cruise(void) {
 
   assert_int(NGTCP2_CRUISE_PHASE_SEEK, !=, l.cruise.phase);
   assert_uint64(11250000, <=, l.cruise.cap);
+}
+
+static void hybla_setup(ngtcp2_cc_hybla *hybla, ngtcp2_log *log,
+                        ngtcp2_conn_stat *cstat) {
+  memset(cstat, 0, sizeof(*cstat));
+  cstat->max_tx_udp_payload_size = 1200;
+  cstat->cwnd = ngtcp2_cc_compute_initcwnd(1200);
+  cstat->ssthresh = UINT64_MAX;
+  cstat->congestion_recovery_start_ts = UINT64_MAX;
+  cstat->first_rtt_sample_ts = UINT64_MAX;
+
+  ngtcp2_log_init(log, NULL, NULL, NULL, NULL, 0, NULL);
+  ngtcp2_cc_hybla_init(hybla, log, cstat);
+}
+
+static void hybla_ack(ngtcp2_cc_hybla *hybla, ngtcp2_conn_stat *cstat,
+                      ngtcp2_tstamp sent_ts) {
+  ngtcp2_cc_pkt pkt;
+
+  ngtcp2_cc_pkt_init(&pkt, 0, 1200, NGTCP2_PKTNS_ID_APPLICATION, sent_ts, 0, 0,
+                     0);
+  hybla->cc.on_pkt_acked(&hybla->cc, cstat, &pkt, 0);
+}
+
+void test_ngtcp2_cc_hybla(void) {
+  ngtcp2_cc_hybla hybla;
+  ngtcp2_log log;
+  ngtcp2_conn_stat cstat;
+  ngtcp2_cc_ack ack = {0};
+  uint64_t cwnd;
+  size_t i;
+
+  /* Without an RTT sample, rho is 1: Reno's slow start. */
+  hybla_setup(&hybla, &log, &cstat);
+  cwnd = cstat.cwnd;
+  hybla_ack(&hybla, &cstat, 0);
+
+  assert_uint64(8, ==, hybla.rho_3ls);
+  assert_uint64(cwnd + 1200, ==, cstat.cwnd);
+
+  /* At 100ms, rho is 4: 2^4 - 1 bytes per byte acknowledged. */
+  cstat.first_rtt_sample_ts = 0;
+  cstat.min_rtt = 100 * NGTCP2_MILLISECONDS;
+  cwnd = cstat.cwnd;
+  hybla_ack(&hybla, &cstat, 0);
+
+  assert_uint64(4 << 3, ==, hybla.rho_3ls);
+  assert_uint64(cwnd + 15 * 1200, ==, cstat.cwnd);
+
+  /* rho follows the smallest RTT sample: 37.5ms is rho 1.5, and
+     2^1.5 - 1 is 234/128 with the table's precision. */
+  cstat.min_rtt = 37500 * NGTCP2_MICROSECONDS;
+  cwnd = cstat.cwnd;
+  hybla_ack(&hybla, &cstat, 0);
+
+  assert_uint64(12, ==, hybla.rho_3ls);
+  assert_uint64(cwnd + 1200 * 234 / 128, ==, cstat.cwnd);
+
+  cstat.min_rtt = 100 * NGTCP2_MILLISECONDS;
+  hybla_ack(&hybla, &cstat, 0);
+
+  assert_uint64(12, ==, hybla.rho_3ls);
+
+  /* A loss halves the window, as in Reno. */
+  hybla_setup(&hybla, &log, &cstat);
+  cstat.first_rtt_sample_ts = 0;
+  cstat.min_rtt = 100 * NGTCP2_MILLISECONDS;
+  cstat.cwnd = 240000;
+  hybla.cc.congestion_event(&hybla.cc, &cstat, 0, &ack, 1);
+
+  assert_uint64(120000, ==, cstat.cwnd);
+  assert_uint64(120000, ==, cstat.ssthresh);
+
+  /* A packet sent before the loss adds nothing. */
+  hybla_ack(&hybla, &cstat, 1);
+
+  assert_uint64(120000, ==, cstat.cwnd);
+
+  /* Congestion avoidance adds rho^2 packets per window acknowledged:
+     at 100ms, 16, where Reno adds 1. */
+  for (i = 0; i < 100; ++i) {
+    hybla_ack(&hybla, &cstat, 2);
+  }
+
+  assert_uint64(120000 + 16 * 1200 * 9 / 10, <, cstat.cwnd);
+  assert_uint64(120000 + 16 * 1200, >=, cstat.cwnd);
+
+  /* Persistent congestion leaves 2 packets. */
+  hybla.cc.on_persistent_congestion(&hybla.cc, &cstat, 2);
+
+  assert_uint64(2 * 1200, ==, cstat.cwnd);
+
+  /* At 2.6s, rho is 104, and slow start adds 2^16 packets per packet
+     acknowledged, up to the cap of 65535 packets. */
+  hybla_setup(&hybla, &log, &cstat);
+  cstat.first_rtt_sample_ts = 0;
+  cstat.min_rtt = 2600 * NGTCP2_MILLISECONDS;
+  hybla_ack(&hybla, &cstat, 0);
+
+  assert_uint64(104 << 3, ==, hybla.rho_3ls);
+  assert_uint64(65535 * 1200, ==, cstat.cwnd);
+
+  /* rho stops at 1024. */
+  hybla_setup(&hybla, &log, &cstat);
+  cstat.first_rtt_sample_ts = 0;
+  cstat.min_rtt = 60 * NGTCP2_SECONDS;
+  hybla_ack(&hybla, &cstat, 0);
+
+  assert_uint64(1024 << 3, ==, hybla.rho_3ls);
+
+  /* A reset forgets the RTT. */
+  hybla.cc.reset(&hybla.cc, &cstat, 0);
+
+  assert_uint64(8, ==, hybla.rho_3ls);
+  assert_uint64(UINT64_MAX, ==, hybla.min_rtt);
 }

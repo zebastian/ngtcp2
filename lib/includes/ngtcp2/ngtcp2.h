@@ -1773,11 +1773,18 @@ typedef enum ngtcp2_cc_algo {
    * losses are noise and outages rather than congestion, and ignores
    * loss.
    */
-  NGTCP2_CC_ALGO_CRUISE = 0x03
+  NGTCP2_CC_ALGO_CRUISE = 0x03,
+  /**
+   * :enum:`NGTCP2_CC_ALGO_HYBLA` represents Hybla (C. Caini and
+   * R. Firrincieli, 2004): Reno, with the window growing per RTT as
+   * Reno's would at an RTT of 25 ms, for long satellite paths.
+   */
+  NGTCP2_CC_ALGO_HYBLA = 0x04
 } ngtcp2_cc_algo;
 
-/* Let an application test for this with #ifdef. */
+/* Let an application test for these with #ifdef. */
 #define NGTCP2_CC_ALGO_CRUISE NGTCP2_CC_ALGO_CRUISE
+#define NGTCP2_CC_ALGO_HYBLA NGTCP2_CC_ALGO_HYBLA
 
 /**
  * @functypedef
