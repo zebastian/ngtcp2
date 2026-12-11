@@ -37,6 +37,7 @@ static const MunitTest tests[] = {
   munit_void_test(test_ngtcp2_cbrt),
   munit_void_test(test_ngtcp2_cc_cruise),
   munit_void_test(test_ngtcp2_cc_hybla),
+  munit_void_test(test_ngtcp2_cc_open_loop),
   munit_test_end(),
 };
 
@@ -417,4 +418,48 @@ void test_ngtcp2_cc_hybla(void) {
 
   assert_uint64(8, ==, hybla.rho_3ls);
   assert_uint64(UINT64_MAX, ==, hybla.min_rtt);
+}
+
+void test_ngtcp2_cc_open_loop(void) {
+  ngtcp2_cc_open_loop ol;
+  ngtcp2_log log;
+  ngtcp2_conn_stat cstat;
+  ngtcp2_cc_ack ack = {0};
+
+  memset(&cstat, 0, sizeof(cstat));
+  cstat.max_tx_udp_payload_size = 1200;
+  cstat.first_rtt_sample_ts = UINT64_MAX;
+  cstat.initial_rtt = NGTCP2_DEFAULT_INITIAL_RTT;
+  ngtcp2_log_init(&log, NULL, NULL, NULL, NULL, 0, NULL);
+
+  /* 10 Mbit/s with the headers: the payload goes out at 1200 / 1228 of
+     it, and the window covers two RTTs and an outage. */
+  ngtcp2_cc_open_loop_init(&ol, &log, &cstat, 1250000);
+
+  assert_uint64((NGTCP2_SECONDS << 10) * 1228 / 1200 / 1250000, ==,
+                cstat.pacing_interval_m);
+  assert_size(2400, ==, cstat.send_quantum);
+  assert_uint64(1250000ULL * (2 * 333 + 5000) / 1000, ==, cstat.cwnd);
+
+  /* Loss means nothing to it. */
+  assert_null(ol.cc.congestion_event);
+  assert_null(ol.cc.on_persistent_congestion);
+  assert_null(ol.cc.on_pkt_lost);
+
+  /* The window follows the RTT; the rate stays. */
+  cstat.first_rtt_sample_ts = 0;
+  cstat.smoothed_rtt = 2600 * NGTCP2_MILLISECONDS;
+  ol.cc.on_ack_recv(&ol.cc, &cstat, &ack, 0);
+
+  assert_uint64((NGTCP2_SECONDS << 10) * 1228 / 1200 / 1250000, ==,
+                cstat.pacing_interval_m);
+  assert_uint64(1250000ULL * (2 * 2600 + 5000) / 1000, ==, cstat.cwnd);
+
+  /* Without a rate, an initial window per initial RTT. */
+  cstat.first_rtt_sample_ts = UINT64_MAX;
+  ngtcp2_cc_open_loop_init(&ol, &log, &cstat, 0);
+
+  assert_uint64((NGTCP2_SECONDS << 10) * 1228 / 1200 /
+                  (12000 * NGTCP2_SECONDS / NGTCP2_DEFAULT_INITIAL_RTT),
+                ==, cstat.pacing_interval_m);
 }

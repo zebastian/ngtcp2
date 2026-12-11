@@ -370,6 +370,34 @@ void ngtcp2_cc_hybla_cc_congestion_event(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat,
 void ngtcp2_cc_hybla_cc_reset(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat,
                               ngtcp2_tstamp ts);
 
+/* NGTCP2_OPEN_LOOP_HDRLEN is the IPv4 and UDP header each packet
+   carries beyond its UDP payload, which the rate counts. */
+#define NGTCP2_OPEN_LOOP_HDRLEN 28
+/* NGTCP2_OPEN_LOOP_OUTAGE is how long, beyond two RTTs, the window
+   lets the rate run on without acknowledgements. */
+#define NGTCP2_OPEN_LOOP_OUTAGE (5 * NGTCP2_SECONDS)
+
+/* ngtcp2_cc_open_loop sends at a fixed rate, as a schedule gives it
+   (draft-ietf-tiptop-quic-profile), and ignores loss, delay and
+   acknowledgements.  Its window only bounds what an outage can leave
+   in flight. */
+typedef struct ngtcp2_cc_open_loop {
+  ngtcp2_cc cc;
+  /* rate is the rate in bytes per second, IP and UDP headers
+     included; 0 for an initial window per initial RTT. */
+  uint64_t rate;
+} ngtcp2_cc_open_loop;
+
+void ngtcp2_cc_open_loop_init(ngtcp2_cc_open_loop *ol, ngtcp2_log *log,
+                              ngtcp2_conn_stat *cstat, uint64_t rate);
+
+void ngtcp2_cc_open_loop_cc_on_ack_recv(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat,
+                                        const ngtcp2_cc_ack *ack,
+                                        ngtcp2_tstamp ts);
+
+void ngtcp2_cc_open_loop_cc_reset(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat,
+                                  ngtcp2_tstamp ts);
+
 typedef struct ngtcp2_cubic_vars {
   uint64_t cwnd_prior;
   uint64_t w_max;

@@ -1524,6 +1524,11 @@ static int conn_new(ngtcp2_conn **pconn, const ngtcp2_cid *dcid,
     ngtcp2_cc_hybla_init(&(*pconn)->hybla, &(*pconn)->log, &(*pconn)->cstat);
 
     break;
+  case NGTCP2_CC_ALGO_OPEN_LOOP:
+    ngtcp2_cc_open_loop_init(&(*pconn)->open_loop, &(*pconn)->log,
+                             &(*pconn)->cstat, settings->cc_rate);
+
+    break;
   default:
     ngtcp2_unreachable();
   }

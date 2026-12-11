@@ -1779,12 +1779,21 @@ typedef enum ngtcp2_cc_algo {
    * R. Firrincieli, 2004): Reno, with the window growing per RTT as
    * Reno's would at an RTT of 25 ms, for long satellite paths.
    */
-  NGTCP2_CC_ALGO_HYBLA = 0x04
+  NGTCP2_CC_ALGO_HYBLA = 0x04,
+  /**
+   * :enum:`NGTCP2_CC_ALGO_OPEN_LOOP` represents an open-loop
+   * controller, which sends at the rate :member:`ngtcp2_settings.cc_rate`
+   * gives, as a schedule would, and ignores loss, delay and
+   * acknowledgements.  It is meant for a path the connection has to
+   * itself, whose rate is known.
+   */
+  NGTCP2_CC_ALGO_OPEN_LOOP = 0x05
 } ngtcp2_cc_algo;
 
 /* Let an application test for these with #ifdef. */
 #define NGTCP2_CC_ALGO_CRUISE NGTCP2_CC_ALGO_CRUISE
 #define NGTCP2_CC_ALGO_HYBLA NGTCP2_CC_ALGO_HYBLA
+#define NGTCP2_CC_ALGO_OPEN_LOOP NGTCP2_CC_ALGO_OPEN_LOOP
 
 /**
  * @functypedef
@@ -1892,7 +1901,8 @@ typedef enum ngtcp2_token_type {
 #define NGTCP2_SETTINGS_V4 4
 #define NGTCP2_SETTINGS_V5 5
 #define NGTCP2_SETTINGS_V6 6
-#define NGTCP2_SETTINGS_VERSION NGTCP2_SETTINGS_V6
+#define NGTCP2_SETTINGS_V7 7
+#define NGTCP2_SETTINGS_VERSION NGTCP2_SETTINGS_V7
 
 /**
  * @struct
@@ -2182,6 +2192,15 @@ typedef struct ngtcp2_settings {
    * one, which can fill a narrow return path.
    */
   ngtcp2_duration ack_delay;
+  /* The following fields have been added since NGTCP2_SETTINGS_V7. */
+  /**
+   * :member:`cc_rate` is the rate in bytes per second that
+   * :enum:`ngtcp2_cc_algo.NGTCP2_CC_ALGO_OPEN_LOOP` sends at, counting
+   * 28 octets of IPv4 and UDP header per packet, as a link's rate
+   * does.  0 means an initial window per initial RTT.  Other
+   * congestion controllers ignore it.
+   */
+  uint64_t cc_rate;
 } ngtcp2_settings;
 
 /**

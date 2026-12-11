@@ -343,6 +343,64 @@ void ngtcp2_cc_hybla_cc_reset(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat,
   hybla_cc_reset(hybla, cstat);
 }
 
+/* open_loop_set sets the pacing interval, send quantum and window for
+   the rate. */
+static void open_loop_set(ngtcp2_cc_open_loop *ol, ngtcp2_conn_stat *cstat) {
+  uint64_t mtu = cstat->max_tx_udp_payload_size;
+  ngtcp2_duration rtt = cstat->first_rtt_sample_ts == UINT64_MAX
+                          ? cstat->initial_rtt
+                          : cstat->smoothed_rtt;
+  uint64_t rate = ol->rate;
+
+  if (rate == 0) {
+    rate = ngtcp2_cc_compute_initcwnd((size_t)mtu) * NGTCP2_SECONDS /
+           ngtcp2_max(cstat->initial_rtt, 1);
+  }
+
+  /* The rate counts each packet's IP and UDP header; pacing counts
+     only its UDP payload. */
+  cstat->pacing_interval_m = ngtcp2_max(
+    (NGTCP2_SECONDS << 10) * (mtu + NGTCP2_OPEN_LOOP_HDRLEN) / mtu / rate, 1);
+  cstat->send_quantum =
+    (size_t)ngtcp2_max(ngtcp2_min(rate / 1000, 64 * 1024), 2 * mtu);
+  cstat->cwnd = ngtcp2_max(
+    rate * ((2 * rtt + NGTCP2_OPEN_LOOP_OUTAGE) / NGTCP2_MILLISECONDS) / 1000,
+    ngtcp2_cc_compute_initcwnd((size_t)mtu));
+}
+
+void ngtcp2_cc_open_loop_init(ngtcp2_cc_open_loop *ol, ngtcp2_log *log,
+                              ngtcp2_conn_stat *cstat, uint64_t rate) {
+  *ol = (ngtcp2_cc_open_loop){
+    .cc =
+      {
+        .log = log,
+        .on_ack_recv = ngtcp2_cc_open_loop_cc_on_ack_recv,
+        .reset = ngtcp2_cc_open_loop_cc_reset,
+      },
+    .rate = rate,
+  };
+
+  open_loop_set(ol, cstat);
+}
+
+void ngtcp2_cc_open_loop_cc_on_ack_recv(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat,
+                                        const ngtcp2_cc_ack *ack,
+                                        ngtcp2_tstamp ts) {
+  ngtcp2_cc_open_loop *ol = ngtcp2_struct_of(cc, ngtcp2_cc_open_loop, cc);
+  (void)ack;
+  (void)ts;
+
+  open_loop_set(ol, cstat);
+}
+
+void ngtcp2_cc_open_loop_cc_reset(ngtcp2_cc *cc, ngtcp2_conn_stat *cstat,
+                                  ngtcp2_tstamp ts) {
+  ngtcp2_cc_open_loop *ol = ngtcp2_struct_of(cc, ngtcp2_cc_open_loop, cc);
+  (void)ts;
+
+  open_loop_set(ol, cstat);
+}
+
 static void cubic_vars_reset(ngtcp2_cubic_vars *v) {
   v->cwnd_prior = 0;
   v->w_max = 0;

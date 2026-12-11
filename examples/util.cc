@@ -382,6 +382,8 @@ std::string_view strccalgo(ngtcp2_cc_algo cc_algo) {
     return "cruise"sv;
   case NGTCP2_CC_ALGO_HYBLA:
     return "hybla"sv;
+  case NGTCP2_CC_ALGO_OPEN_LOOP:
+    return "open-loop"sv;
   default:
     assert(0);
     abort();
